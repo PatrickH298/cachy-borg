@@ -1,9 +1,11 @@
 """Unit tests for cachy-borg: settings, the plan, Borg's arguments and
-exit codes, when to skip, and what to tell the user.
+exit codes, when to skip, what to tell the user, and the package.
 Run with: python3 -m unittest discover -s tests -p 'test_*.py'
 """
 
+import base64
 import datetime
+import hashlib
 import importlib.machinery
 import importlib.util
 import os
@@ -409,10 +411,54 @@ class Times(unittest.TestCase):
         self.assertTrue(cb.due({}, "last_compact", 24, T0))
 
 
+def pgp_fingerprint(armored):
+    """The fingerprint of the OpenPGP v4 public key in an armored block,
+    as gpg shows it (RFC 4880, 12.2)."""
+    lines = armored.strip().splitlines()
+    body = lines[lines.index("-----BEGIN PGP PUBLIC KEY BLOCK-----") + 1 : lines.index("-----END PGP PUBLIC KEY BLOCK-----")]
+    body = body[body.index("") + 1 :]  # after the armor's headers
+    data = base64.b64decode("".join(line for line in body if not line.startswith("=")))
+    if data[0] & 0x40:  # a new-format packet header
+        tag, first = data[0] & 0x3F, data[1]
+        if first < 192:
+            length, start = first, 2
+        elif first < 224:
+            length, start = ((first - 192) << 8) + data[2] + 192, 3
+        else:
+            length, start = int.from_bytes(data[2:6], "big"), 6
+    else:
+        tag, size = (data[0] >> 2) & 0x0F, 1 << (data[0] & 3)
+        length, start = int.from_bytes(data[1 : 1 + size], "big"), 1 + size
+    packet = data[start : start + length]
+    if tag != 6 or packet[0] != 4:
+        raise ValueError(f"not a v4 public key: packet {tag}, version {packet[0]}")
+    return hashlib.sha1(b"\x99" + len(packet).to_bytes(2, "big") + packet).hexdigest().upper()
+
+
 class Packaging(unittest.TestCase):
     def test_pkgbuild_version_matches(self):
         pkgbuild = (REPO / "PKGBUILD").read_text()
         self.assertIn(f"pkgver={cb.__version__}\n", pkgbuild)
+
+    def test_releases_are_tagged_by_pkgver(self):
+        # ci/release.sh tags v<pkgver>: a second pkgrel would never be released.
+        pkgbuild = (REPO / "PKGBUILD").read_text()
+        self.assertIn("\npkgrel=1\n", pkgbuild)
+        self.assertRegex(cb.__version__, r"^\d+\.\d+\.\d+$")
+
+    def test_readme_adds_the_releases_with_signatures_required(self):
+        readme = (REPO / "README.md").read_text()
+        section = re.search(r"^ *\[cachy-borg\]\n *SigLevel = (.*)\n *Server = (.*)$", readme, re.M)
+        self.assertIsNotNone(section, "README.md has no [cachy-borg] section for pacman.conf")
+        self.assertEqual(section.group(1), "Required DatabaseRequired")
+        self.assertEqual(section.group(2), "https://github.com/PatrickH298/cachy-borg/releases/latest/download")
+
+    def test_readme_trusts_the_key_in_keys(self):
+        key = REPO / "keys/cachy-borg.asc"
+        self.assertTrue(key.exists(), "keys/cachy-borg.asc is missing: ci/new-signing-key.sh makes it (AGENTS.md, Releasing)")
+        trusted = re.search(r"^ *sudo pacman-key --lsign-key (\S+)$", (REPO / "README.md").read_text(), re.M)
+        self.assertIsNotNone(trusted, "README.md has no pacman-key --lsign-key command")
+        self.assertEqual(trusted.group(1), pgp_fingerprint(key.read_text()))
 
     def test_units_name_the_config_and_directories_the_program_uses(self):
         service = (REPO / "systemd/cachy-borg.service").read_text()

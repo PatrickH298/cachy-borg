@@ -1,4 +1,5 @@
-# Lint, unit tests, and the end-to-end test in a CachyOS container.
+# Lint, unit tests, and the end-to-end test in a CachyOS container; then, on
+# main, the release of a new version (AGENTS.md, "Releasing").
 #
 # Also weekly: the end-to-end test installs the current CachyOS packages
 # (Borg, Python, systemd, btrfs-progs), so an update that breaks the backups
@@ -49,7 +50,7 @@ jobs:
         run: yamllint --strict .
 
       - name: shellcheck
-        run: shellcheck tests/*.sh
+        run: shellcheck tests/*.sh ci/*.sh
 
       - name: actionlint
         run: actionlint
@@ -93,3 +94,51 @@ jobs:
 
       - name: End-to-end test (CachyOS container, systemd, Btrfs, Borg over SSH)
         run: tests/e2e.sh
+
+  # A release is a version bump merged into main. Once every check has passed
+  # on main, a version in PKGBUILD without a release yet is published:
+  # workstations update from the latest release (ci/release.sh).
+  version:
+    name: New version
+    if: >-
+      github.repository == 'PatrickH298/cachy-borg' && github.ref == 'refs/heads/main'
+      && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    needs: [lint, unit, e2e]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Is the version in PKGBUILD released?
+        id: check
+        run: ci/release.sh check >>"$GITHUB_OUTPUT"
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  release:
+    name: Release
+    needs: version
+    if: needs.version.outputs.version != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    # The signing key is this environment's secret, and only main may use
+    # the environment (ci/new-signing-key.sh sets it up).
+    environment: release
+    permissions:
+      contents: write # creates the release, its tag and its files
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build, check and publish the signed package repository
+        run: ci/release.sh publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PACKAGE_SIGNING_KEY: ${{ secrets.PACKAGE_SIGNING_KEY }}

@@ -1,0 +1,5 @@
+# pacman runs these when it installs or updates cachy-borg (PKGBUILD).
+
+post_install() {
+  echo "cachy-borg backs nothing up until it is set up: /usr/share/doc/cachy-borg/README.md, \"Setting up\"."
+}

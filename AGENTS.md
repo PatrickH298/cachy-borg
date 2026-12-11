@@ -11,16 +11,22 @@ and a systemd service and timer that run it hourly as root on a CachyOS
 workstation. Each run snapshots the Btrfs subvolumes it backs up, runs
 `borg create` from the snapshots, deletes them, then prunes and maintains the
 repository. The package is built with `makepkg` from `PKGBUILD`, which runs
-`make install` (`Makefile`).
+`make install` (`Makefile`). Each release on GitHub is a signed pacman
+repository; workstations install from the latest and update with
+`pacman -Syu` ([Releasing](#releasing)).
 
 | Path | What |
 | --- | --- |
 | `cachy-borg` | The program: settings, the plan, snapshots and mounts, Borg, notifications, the commands |
 | `config.example.toml` | Every setting, explained, with its default |
 | `systemd/` | The service (`@bindir@` is filled in by `make install`) and the timer |
-| `PKGBUILD`, `Makefile` | The package |
+| `PKGBUILD`, `Makefile`, `cachy-borg.install` | The package; what pacman says when it installs it |
+| `ci/build-repo.sh`, `ci/install-from-repo.sh` | The signed package repository a release publishes; installing and updating from it as a workstation does |
+| `ci/release.sh`, `ci/new-signing-key.sh`, `keys/cachy-borg.asc` | Releasing; the key that signs the releases, and its public half |
+| `ci/build-image.sh` | Builds `tests/Dockerfile`, where the end-to-end test runs and releases are built |
 | `tests/test_units.py` | Unit tests: no root, no Borg |
 | `tests/e2e.sh`, `tests/e2e-container.sh`, `tests/Dockerfile` | The end-to-end test, in a CachyOS container running systemd |
+| `.github/rulesets/` | The rules for main, applied by hand in the repository's settings |
 
 ## Rules that protect the user's data
 
@@ -52,6 +58,13 @@ repository. The package is built with `makepkg` from `PKGBUILD`, which runs
 - **Quiet unless it needs the user.** Offline and skipped runs notify nobody;
   a failure notifies once when it starts, staleness once a day, recovery
   once (`decide`). Keep it that way: an alert that fires hourly gets ignored.
+- **Main reaches every workstation.** A version bump merged into main is
+  released, and workstations run it after their next `pacman -Syu`, as root.
+  An update must work with the settings and state the previous version left:
+  a setting is never renamed or removed without the old one still working.
+- **Releases are signed, and never change.** Only the release job signs, with
+  the secret only it can read. Never upload, replace or delete a release's
+  files by hand: a fix is a new version.
 
 ## Conventions
 
@@ -73,7 +86,7 @@ repository. The package is built with `makepkg` from `PKGBUILD`, which runs
 - **Docs**: short sentences, plain words, specifics over adjectives. Change
   README.md and `config.example.toml` in the same commit as the behaviour.
 - **Version**: `__version__` in `cachy-borg` and `pkgver` in `PKGBUILD`
-  change together (a unit test checks).
+  change together, and `pkgrel` stays 1 (a unit test checks both).
 
 ## Checking a change
 
@@ -86,7 +99,7 @@ python3 -m venv /tmp/lint && /tmp/lint/bin/pip install --require-hashes -r ci/re
 ```
 
 ```bash
-PATH=/tmp/lint/bin:$PATH sh -c 'yamllint --strict . && shellcheck tests/*.sh && actionlint && zizmor --persona regular .github/workflows'
+PATH=/tmp/lint/bin:$PATH sh -c 'yamllint --strict . && shellcheck tests/*.sh ci/*.sh && actionlint && zizmor --persona regular .github/workflows'
 ```
 
 ```bash
@@ -98,9 +111,11 @@ tests/e2e.sh
 ```
 
 - The end-to-end test needs Docker, a kernel with Btrfs and loop devices,
-  and a privileged container. It builds and installs the package with
-  `makepkg` and `pacman -U`, then runs the service against a Btrfs
-  filesystem on a loop device and an SSH Borg server in the same container.
+  and a privileged container. It builds the package repository as a release
+  does, signed with a key of its own, and installs from it as README.md
+  says. It runs the service against a Btrfs filesystem on a loop device and
+  an SSH Borg server in the same container. Then it updates to a next
+  version with `pacman -Syu`, after refusing one signed by an untrusted key.
   `KEEP=1` leaves the container running. Behind a TLS-inspecting proxy, set
   `TEST_PROXY_PORT` and `TEST_EXTRA_CA`.
 - A change in behaviour gets a scenario in `tests/e2e-container.sh`, or a
@@ -108,3 +123,36 @@ tests/e2e.sh
 - CI also runs weekly against the current CachyOS image, so an update of
   Borg, Python or systemd that breaks the backups shows up before a user's
   notification does.
+
+## Releasing
+
+A release is a version bump merged into main: `__version__` in `cachy-borg`
+and `pkgver` in `PKGBUILD`, the same new number (`major.minor.patch`). Once
+Lint, Unit tests and End to end have passed on main, the jobs `New version`
+and `Release` run `ci/release.sh`. It builds the package, signs it and the
+repository's database, and installs from them in a container, trusting only
+`keys/cachy-borg.asc`. Then it publishes the GitHub release `v<version>`,
+with notes generated from the merged pull requests. Workstations get it at
+their next `pacman -Syu`: the release marked latest is their repository.
+
+- A version that has a release is left alone. One lower than the latest
+  release is refused: pacman would not update to it.
+- A failed release is tried again by running the CI workflow on main
+  (Actions, CI, Run workflow).
+- `PACKAGE_SIGNING_KEY=... ci/release.sh build OUT` makes a release's files
+  and checks them, without publishing.
+
+Once, before the first release:
+
+1. Run `ci/new-signing-key.sh` on a machine with gpg, and gh logged in as an
+   admin of the repository. It makes the key and stores it as the secret
+   `PACKAGE_SIGNING_KEY` of the environment `release`, which only main may
+   use. It writes `keys/cachy-borg.asc`, and puts the key's fingerprint in
+   README.md. Commit both files; a unit test checks that they agree.
+2. Import `.github/rulesets/main.json` (Settings, Rules, Rulesets), and turn
+   on release immutability (Settings, General, Releases): a published
+   release, its files and its tag can then not change.
+
+To replace the key (lost, or leaked), run `ci/new-signing-key.sh` again and
+commit. Each workstation must then trust the new key with README.md's two
+`pacman-key` commands: until it does, pacman refuses the updates.

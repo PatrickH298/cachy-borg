@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 # The end-to-end test's scenarios, as root inside the container tests/e2e.sh
-# starts (CachyOS, systemd). The workstation's /home and /data are Btrfs
-# subvolumes on a loop device; its Borg server is sshd on 127.0.0.1:2222
-# with a forced borg serve, as on a Storage Box.
+# starts (CachyOS, systemd). The workstation installs cachy-borg from a
+# package repository made as a release makes it (ci/build-repo.sh), signed
+# with the test's own key, in /srv/packages/latest, and later updates from
+# the same address. Its /home and /data are Btrfs subvolumes on a loop
+# device; its Borg server is sshd on 127.0.0.1:2222 with a forced borg
+# serve, as on a Storage Box.
 #
 #   --detach   stop everything using the loop device and detach it
 #              (tests/e2e.sh's cleanup)
@@ -13,6 +16,7 @@ readonly ETC=/etc/cachy-borg CONF=/etc/cachy-borg/config.toml
 readonly STATE=/var/lib/cachy-borg/state.json
 readonly NOTIFY_LOG=/run/e2e-notify.log HC_LOG=/run/e2e-healthchecks.log
 readonly MARKER=/data/projects/during-backup.txt
+readonly PACKAGES=/srv/packages KEYS=/root/e2e-keys
 
 step() { printf '\n\033[1m--> %s\033[0m\n' "$*"; }
 fail() {
@@ -86,12 +90,40 @@ healthchecks_url = "http://127.0.0.1:8099/ping/e2e"
 EOF
 }
 
-step "The package: makepkg as a user, pacman -U"
-useradd -r -m -d /var/lib/builder builder
-cp -r /src /var/lib/builder/src
-chown -R builder: /var/lib/builder/src
-runuser -u builder -- sh -c 'cd /var/lib/builder/src && makepkg --noconfirm' >/dev/null
-pacman -U --noconfirm /var/lib/builder/src/cachy-borg-*.pkg.tar.zst >/dev/null
+# Makes a signing key NAME: KEYS/NAME.asc (public) and KEYS/NAME.secret.
+new_key() {
+  local home
+  home=$(mktemp -d)
+  gpg --homedir "$home" --batch --quiet --passphrase '' --quick-gen-key "cachy-borg e2e $1" ed25519 sign never
+  mkdir -p "$KEYS"
+  gpg --homedir "$home" --batch --armor --export >"$KEYS/$1.asc"
+  gpg --homedir "$home" --batch --armor --export-secret-keys >"$KEYS/$1.secret"
+  gpgconf --homedir "$home" --kill gpg-agent
+  rm -rf "$home"
+}
+# Builds the checkout SRC into the repository PACKAGES/DIR, signed with KEY.
+release() {
+  PACKAGE_SIGNING_KEY=$(cat "$KEYS/$3.secret") "$1/ci/build-repo.sh" "$PACKAGES/$2" >/dev/null
+}
+# Points PACKAGES/latest at DIR, as GitHub's latest release, and runs
+# pacman -Syu from it with the trusted key.
+update_from() {
+  ln -sfn "$1" "$PACKAGES/latest"
+  /src/ci/install-from-repo.sh "$PACKAGES/latest" "$KEYS/trusted.asc" 2>&1
+}
+
+step "The package: a release's signed repository, installed as README.md says"
+version=$(sed -n 's/^pkgver=//p' /src/PKGBUILD)
+new_key trusted
+release /src 1 trusted
+for f in cachy-borg-"$version"-1-any.pkg.tar.zst{,.sig} cachy-borg.{db,files}{,.sig}; do
+  [[ -f $PACKAGES/1/$f ]] || fail "the release has no $f: $(ls "$PACKAGES/1")"
+done
+assets=("$PACKAGES/1"/*)
+((${#assets[@]} == 6)) || fail "the release holds more than its six files: $(ls "$PACKAGES/1")"
+out=$(update_from 1) || fail "pacman: $out"
+[[ $(pacman -Q cachy-borg) == "cachy-borg $version-1" ]] || fail "installed: $(pacman -Q cachy-borg)"
+says "$out" "backs nothing up until it is set up" || fail "no word on setting it up: $out"
 for f in /usr/bin/cachy-borg /usr/lib/systemd/system/cachy-borg.service /usr/lib/systemd/system/cachy-borg.timer \
   /usr/share/doc/cachy-borg/config.example.toml /usr/share/licenses/cachy-borg/LICENSE; do
   pacman -Qo "$f" >/dev/null || fail "the package does not hold $f"
@@ -99,7 +131,7 @@ done
 [[ $(stat -c %a "$ETC") == 700 ]] || fail "$ETC is not 0700"
 grep -qx 'ExecStart=/usr/bin/cachy-borg run' /usr/lib/systemd/system/cachy-borg.service
 systemd-analyze verify /usr/lib/systemd/system/cachy-borg.service /usr/lib/systemd/system/cachy-borg.timer
-ok "installed; systemd-analyze verify passes"
+ok "cachy-borg $version installed, its signatures checked; systemd-analyze verify passes"
 
 step "A workstation: Btrfs subvolumes @home and @data on a loop device"
 truncate -s 2G "$IMG"
@@ -320,5 +352,40 @@ systemctl enable --now cachy-borg.timer
 systemctl is-active -q cachy-borg.timer
 says "$(systemctl list-timers --no-pager cachy-borg.timer)" cachy-borg.service
 ok "status reads; the timer is active"
+
+step "An update signed by a key the workstation does not trust is refused"
+next=${version%.*}.$((${version##*.} + 1))
+rm -rf /var/tmp/next && mkdir /var/tmp/next
+tar -C /src -cf - . | tar -C /var/tmp/next -xf -
+sed -i "s/^pkgver=.*/pkgver=$next/" /var/tmp/next/PKGBUILD
+sed -i "s/^__version__ = .*/__version__ = \"$next\"/" /var/tmp/next/cachy-borg
+new_key untrusted
+# Known to pacman, but not signed by its local key: refused, without a
+# keyserver.
+pacman-key --add "$KEYS/untrusted.asc" >/dev/null
+release /var/tmp/next untrusted untrusted
+if out=$(update_from untrusted); then fail "pacman took a repository signed by an untrusted key: $out"; fi
+says "$out" "PGP signature" || fail "pacman: $out"
+[[ $(cachy-borg --version) == "$version" ]] || fail "cachy-borg is now $(cachy-borg --version)"
+ok "pacman refused it; cachy-borg $version stays"
+
+step "An update: the next release, from the same address, with pacman -Syu"
+cp "$CONF" /root/config.before
+release /var/tmp/next 2 trusted
+out=$(update_from 2) || fail "pacman: $out"
+[[ $(cachy-borg --version) == "$next" && $(pacman -Q cachy-borg) == "cachy-borg $next-1" ]] ||
+  fail "after the update: $(pacman -Q cachy-borg): $out"
+! says "$out" "backs nothing up" || fail "the update repeated the installation's message: $out"
+cmp -s "$CONF" /root/config.before || fail "the update changed $CONF"
+[[ -f $ETC/passphrase && -f $ETC/ssh_key && $(stat -c %a "$ETC") == 700 ]] || fail "the update changed $ETC: $(ls -la "$ETC")"
+if ! systemctl is-enabled -q cachy-borg.timer || ! systemctl is-active -q cachy-borg.timer; then
+  fail "the timer is off after the update"
+fi
+# pacman's systemd hook reloaded the units the update replaced.
+for unit in cachy-borg.service cachy-borg.timer; do
+  [[ $(systemctl show -p NeedDaemonReload --value "$unit") == no ]] || fail "systemd still has the old $unit loaded"
+done
+expect_result success ok
+ok "cachy-borg $next: settings, keys and the timer as they were; its first backup is fine"
 
 printf '\n\033[1;32mEnd-to-end test passed.\033[0m\n'

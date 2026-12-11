@@ -18,6 +18,20 @@ how to reproduce it.
 ## Scope
 
 - In scope: `cachy-borg`, the systemd units, the `PKGBUILD` and
-  `Makefile`, and the examples and CI in this repository.
+  `Makefile`, the release workflow and its signing key (`ci/`, `keys/`),
+  and the examples and CI in this repository.
 - Out of scope: vulnerabilities in Borg, OpenSSH, Python or btrfs-progs
   themselves; report those to their projects.
+
+## The signing key
+
+Workstations install and update cachy-borg as root from this repository's
+releases, and trust only packages signed with the key in
+`keys/cachy-borg.asc`. Its secret half is a secret of the repository's
+`release` environment, which only the release job on main can read. If it
+may have leaked, a new key replaces it (AGENTS.md, "Releasing"), and each
+workstation removes the old one:
+
+```bash
+sudo pacman-key --delete <old fingerprint>
+```

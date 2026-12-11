@@ -39,15 +39,60 @@ days is fine.
 
 ## Installing
 
+From the cachy-borg package repository, so that pacman updates it with the
+rest of the system. The repository is the latest release on GitHub: the
+package, signed, and pacman's database for it.
+
+1. **The key that signs the packages.** pacman refuses a package that this
+   key did not sign; the second command trusts it, by its fingerprint.
+
+   ```bash
+   curl -fsSL https://raw.githubusercontent.com/PatrickH298/cachy-borg/main/keys/cachy-borg.asc | sudo pacman-key --add -
+   ```
+
+   ```bash
+   sudo pacman-key --lsign-key FINGERPRINT-OF-THE-RELEASE-KEY
+   ```
+
+2. **The repository.** Add these lines at the end of `/etc/pacman.conf`
+   (`sudoedit /etc/pacman.conf`):
+
+   ```ini
+   [cachy-borg]
+   SigLevel = Required DatabaseRequired
+   Server = https://github.com/PatrickH298/cachy-borg/releases/latest/download
+   ```
+
+3. **The package**, with a full system update: installing after a bare
+   `-Sy` is a partial upgrade, which Arch does not support.
+
+   ```bash
+   sudo pacman -Syu cachy-borg
+   ```
+
+It does nothing until it is set up: the next section.
+
+Without the repository, build the package from a clone with `makepkg -si`;
+it is then updated only when you do that again.
+
+## Updating
+
+`sudo pacman -Syu` (or `paru`, `yay`) updates cachy-borg with the rest of
+the system. The next backup runs the new version; one that is running
+finishes with the old. The settings, the keys in `/etc/cachy-borg` and the
+timer stay as they are. Each release's notes on GitHub say what changed.
+
+To remove it, stop the timer, then the package:
+
 ```bash
-git clone https://github.com/PatrickH298/cachy-borg.git
+sudo systemctl disable --now cachy-borg.timer
 ```
 
 ```bash
-cd cachy-borg && makepkg -si
+sudo pacman -R cachy-borg
 ```
 
-To update, `git pull` in that directory and run `makepkg -si` again.
+`/etc/cachy-borg`, `/var/lib/cachy-borg` and the Borg repository stay.
 
 ## Setting up
 
@@ -259,8 +304,9 @@ sudo cachy-borg borg umount /mnt/borg
 
 ### On a new machine, or after losing the disk
 
-1. Install cachy-borg, and write `/etc/cachy-borg/config.toml` with
-   the same `repository.url` (and the old `archive_prefix`, if it set one).
+1. Install cachy-borg ([Installing](#installing)), and write
+   `/etc/cachy-borg/config.toml` with the same `repository.url` (and the
+   old `archive_prefix`, if it set one).
 2. Put the passphrase back in `/etc/cachy-borg/passphrase`, mode 600.
 3. `sudo cachy-borg init`, install the new SSH key on the server (step 4
    above), and `init` again: it says the repository opens. If the
@@ -296,10 +342,11 @@ python3 -m unittest discover -s tests -p 'test_*.py'
 tests/e2e.sh
 ```
 
-The second builds the package in a CachyOS container running systemd, and
-backs up a Btrfs filesystem on a loop device to an SSH Borg server in the
-same container: it needs Docker and a privileged container. AGENTS.md has the
-rest.
+The second builds the package repository a release publishes, in a CachyOS
+container running systemd, installs and updates from it, and backs up a
+Btrfs filesystem on a loop device to an SSH Borg server in the same
+container: it needs Docker and a privileged container. AGENTS.md has the
+rest, releases included.
 
 ## License
 

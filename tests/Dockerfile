@@ -1,5 +1,6 @@
-# A CachyOS machine for the end-to-end test (tests/e2e.sh): systemd, Borg,
-# the Btrfs tools, makepkg's needs, and sshd for the test's Borg server.
+# A CachyOS machine for the end-to-end test (tests/e2e.sh), and where a
+# release is built and checked (ci/release.sh): systemd, Borg, the Btrfs
+# tools, makepkg's needs, and sshd for the test's Borg server.
 FROM cachyos/cachyos:latest
 
 ENV container=docker
