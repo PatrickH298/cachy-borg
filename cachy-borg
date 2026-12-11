@@ -1,0 +1,1353 @@
+#!/usr/bin/python3
+"""cachy-borg: hourly Borg backups of a CachyOS workstation.
+
+  cachy-borg run [--force]   make one backup, prune, and maintain the
+                             repository (what the timer runs; --force
+                             ignores the battery and metered settings)
+  cachy-borg init [--host-key SHA256:...]
+                             create the passphrase, the SSH key, the
+                             server's known_hosts and the repository
+  cachy-borg status          the last backup and how the last run went
+  cachy-borg plan            what a run would back up, and from where
+  cachy-borg borg ARG...     borg with this machine's repository settings,
+                             for example: cachy-borg borg list
+  cachy-borg notify-test     send a test notification and ping
+
+Settings: /etc/cachy-borg/config.toml (README.md, "Settings"). Runs as
+root. Logs go to the journal: journalctl -u cachy-borg.
+"""
+
+import argparse
+import dataclasses
+import datetime
+import fcntl
+import json
+import os
+import pwd
+import re
+import secrets
+import shlex
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import time
+import tomllib
+import traceback
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+__version__ = "0.1.0"
+
+if sys.version_info < (3, 12):
+    sys.exit("cachy-borg needs Python 3.12 or newer")
+
+# The environment variables are for the tests; systemd sets the last three.
+ETC = Path(os.environ.get("CACHY_BORG_ETC", "/etc/cachy-borg"))
+CONFIG_FILE = ETC / "config.toml"
+STATE_DIR = Path(os.environ.get("STATE_DIRECTORY", "/var/lib/cachy-borg"))
+CACHE_DIR = Path(os.environ.get("CACHE_DIRECTORY", "/var/cache/cachy-borg"))
+# Not systemd's RuntimeDirectory: systemd would delete it when the service
+# stops, even while a run started by hand still has snapshots mounted in it.
+RUN_DIR = Path(os.environ.get("CACHY_BORG_RUN_DIR", "/run/cachy-borg"))
+STATE_FILE = STATE_DIR / "state.json"
+POWER_SUPPLY = Path("/sys/class/power_supply")
+
+# Where the paths are assembled for Borg, from snapshots or bind mounts. Borg
+# runs from inside it with relative paths, so archives hold home/..., not this
+# prefix, and its files cache sees the same path every run.
+MIRROR = RUN_DIR / "root"
+# Each Btrfs filesystem's top level is mounted under here. The snapshots live
+# in its SNAPSHOT_DIR, outside every mounted subvolume, so nobody sees them.
+TOPS = RUN_DIR / "btrfs"
+SNAPSHOT_DIR = ".cachy-borg"
+BTRFS_SUBVOLUME_INO = 256
+
+UNDER_SYSTEMD = "INVOCATION_ID" in os.environ
+LOCK_WAIT = "600"
+CHECKPOINT_INTERVAL = "600"
+
+# Patterns match archived paths (home/alice/..., no leading slash). Caches,
+# trash and downloadable game files: rebuilt or fetched again, and large.
+DEFAULT_EXCLUDE = [
+    "sh:root/.cache",
+    "sh:home/*/.cache",
+    "sh:home/*/.var/app/*/cache",
+    "sh:home/*/.local/share/Trash",
+    "sh:home/*/.local/share/baloo",
+    "sh:home/*/.local/share/containers/storage",
+    # Steam's games, downloads and shader caches. compatdata (Proton's
+    # prefixes, with many games' saves) stays.
+    "sh:home/*/.local/share/Steam/steamapps/common",
+    "sh:home/*/.local/share/Steam/steamapps/downloading",
+    "sh:home/*/.local/share/Steam/steamapps/shadercache",
+    "sh:home/*/.local/share/Steam/steamapps/temp",
+]
+
+# Borg's exit codes with BORG_EXIT_CODES=modern (Borg 1.4).
+RC_WARNINGS = {1} | set(range(100, 128))
+RC_CONNECTION = {80, 81, 87}  # ConnectionClosed, ...WithHint, ConnectionBrokenWithHint
+RC_REPOSITORY_MISSING = 13
+RC_PASSPHRASE_WRONG = 52
+RC_LOCK_TIMEOUT = 73
+
+
+# --- logging -------------------------------------------------------------------
+
+
+def _emit(level, prefix, message):
+    # journald reads a <N> prefix as the line's priority.
+    for line in str(message).splitlines() or [""]:
+        if UNDER_SYSTEMD:
+            print(f"<{level}>{line}", file=sys.stderr, flush=True)
+        else:
+            print(f"{prefix}{line}", file=sys.stderr, flush=True)
+
+
+def log(message):
+    _emit(6, "", message)
+
+
+def warn(message):
+    _emit(4, "warning: ", message)
+
+
+def error(message):
+    _emit(3, "error: ", message)
+
+
+class Failure(Exception):
+    """A failed run: the message says what failed, for the notification."""
+
+
+class Stopped(Exception):
+    """A stop was requested (SIGINT or SIGTERM): shutdown, sleep or Ctrl-C."""
+
+
+# --- settings -------------------------------------------------------------------
+
+
+class ConfigError(Exception):
+    pass
+
+
+@dataclasses.dataclass
+class Config:
+    repository: str
+    remote_path: str = ""
+    passphrase_file: Path = ETC / "passphrase"
+    ssh_key: Path = ETC / "ssh_key"
+    known_hosts: Path = ETC / "known_hosts"
+    paths: list = dataclasses.field(default_factory=lambda: ["/etc", "/home", "/root"])
+    exclude: list = dataclasses.field(default_factory=list)
+    default_exclude: bool = True
+    archive_prefix: str = ""
+    compression: str = "zstd,3"
+    snapshots: bool = True
+    skip_on_battery: bool = True
+    skip_on_metered: bool = True
+    upload_limit_kib: int = 0
+    keep_within: str = "1d"
+    keep_hourly: int = 48
+    keep_daily: int = 14
+    keep_weekly: int = 8
+    keep_monthly: int = 12
+    keep_yearly: int = 0
+    compact_interval_hours: int = 24
+    check_interval_hours: int = 24
+    check_max_minutes: int = 10
+    desktop: bool = True
+    alert_after_hours: int = 48
+    healthchecks_url: str = ""
+
+    def excludes(self):
+        return (DEFAULT_EXCLUDE if self.default_exclude else []) + self.exclude
+
+
+# Section -> key -> (attribute, type). Every key is explained in
+# config.example.toml.
+SCHEMA = {
+    "repository": {
+        "url": ("repository", str),
+        "remote_path": ("remote_path", str),
+        "passphrase_file": ("passphrase_file", Path),
+        "ssh_key": ("ssh_key", Path),
+        "known_hosts": ("known_hosts", Path),
+    },
+    "backup": {
+        "paths": ("paths", list),
+        "exclude": ("exclude", list),
+        "default_exclude": ("default_exclude", bool),
+        "archive_prefix": ("archive_prefix", str),
+        "compression": ("compression", str),
+        "snapshots": ("snapshots", bool),
+        "skip_on_battery": ("skip_on_battery", bool),
+        "skip_on_metered": ("skip_on_metered", bool),
+        "upload_limit_kib": ("upload_limit_kib", int),
+    },
+    "retention": {
+        "keep_within": ("keep_within", str),
+        "keep_hourly": ("keep_hourly", int),
+        "keep_daily": ("keep_daily", int),
+        "keep_weekly": ("keep_weekly", int),
+        "keep_monthly": ("keep_monthly", int),
+        "keep_yearly": ("keep_yearly", int),
+    },
+    "maintenance": {
+        "compact_interval_hours": ("compact_interval_hours", int),
+        "check_interval_hours": ("check_interval_hours", int),
+        "check_max_minutes": ("check_max_minutes", int),
+    },
+    "notify": {
+        "desktop": ("desktop", bool),
+        "alert_after_hours": ("alert_after_hours", int),
+        "healthchecks_url": ("healthchecks_url", str),
+    },
+}
+
+
+def default_prefix():
+    return socket.gethostname().split(".")[0]
+
+
+def parse_config(data):
+    """Turns the parsed TOML into a Config. Refuses unknown keys: a misspelt
+    setting would otherwise do nothing, silently."""
+    errors = []
+    values = {}
+    for section, content in data.items():
+        if section not in SCHEMA:
+            errors.append(f"unknown section [{section}]")
+            continue
+        if not isinstance(content, dict):
+            errors.append(f"[{section}] must be a table")
+            continue
+        for key, value in content.items():
+            if key not in SCHEMA[section]:
+                errors.append(f"unknown setting {section}.{key}")
+                continue
+            attribute, kind = SCHEMA[section][key]
+            if kind is Path:
+                if not isinstance(value, str) or not value.startswith("/"):
+                    errors.append(f"{section}.{key} must be an absolute path")
+                    continue
+                value = Path(value)
+            elif kind is int:
+                # bool is an int in Python; true is not a number here.
+                if type(value) is not int or value < 0:
+                    errors.append(f"{section}.{key} must be a whole number, 0 or more")
+                    continue
+            elif kind is list:
+                if not isinstance(value, list) or not all(isinstance(v, str) and v for v in value):
+                    errors.append(f"{section}.{key} must be a list of non-empty strings")
+                    continue
+            elif type(value) is not kind:
+                errors.append(f"{section}.{key} must be a {'string' if kind is str else 'boolean (true or false)'}")
+                continue
+            values[attribute] = value
+    if "repository" not in values:
+        errors.append("repository.url is required")
+    if errors:
+        raise ConfigError("; ".join(errors))
+
+    config = Config(**values)
+    if not config.archive_prefix:
+        config.archive_prefix = default_prefix()
+    errors.extend(validate(config))
+    if errors:
+        raise ConfigError("; ".join(errors))
+    return config
+
+
+def validate(config):
+    errors = []
+    if not config.repository.strip() or any(c in config.repository for c in "\n\r"):
+        errors.append("repository.url must not be empty")
+    if config.remote_path and not re.fullmatch(r"[A-Za-z0-9._/+-]+", config.remote_path):
+        errors.append("repository.remote_path must be a command name or path, without spaces")
+    # ssh reads UserKnownHostsFile as a list of files, split on spaces.
+    if re.search(r"\s", str(config.known_hosts)):
+        errors.append("repository.known_hosts must not contain spaces")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", config.archive_prefix):
+        errors.append("backup.archive_prefix may hold only letters, digits, dot, dash and underscore")
+    if not re.fullmatch(r"[a-z0-9,]+", config.compression):
+        errors.append("backup.compression must look like zstd,3 or lz4 (borg help compression)")
+    if config.keep_within and not re.fullmatch(r"[1-9][0-9]*[Hdwmy]", config.keep_within):
+        errors.append("retention.keep_within must be a number and one of H, d, w, m, y (for example 1d)")
+    if not config.keep_within and not any(
+        (config.keep_hourly, config.keep_daily, config.keep_weekly, config.keep_monthly, config.keep_yearly)
+    ):
+        errors.append("[retention] must keep something: set keep_within or a keep_ count above 0")
+    if config.compact_interval_hours < 1:
+        errors.append("maintenance.compact_interval_hours must be at least 1")
+    if config.check_interval_hours and config.check_max_minutes < 1:
+        errors.append("maintenance.check_max_minutes must be at least 1 while checks are on")
+    if config.alert_after_hours < 1:
+        errors.append("notify.alert_after_hours must be at least 1")
+    if config.healthchecks_url and not re.match(r"https?://[^/\s]+/\S*$", config.healthchecks_url):
+        errors.append("notify.healthchecks_url must be an http or https URL")
+    for pattern in config.exclude:
+        if any(c in pattern for c in "\n\r"):
+            errors.append("backup.exclude patterns must be one line each")
+    errors.extend(path_errors(config.paths))
+    return errors
+
+
+def path_errors(paths):
+    if not paths:
+        return ["backup.paths must list at least one directory"]
+    errors = []
+    for p in paths:
+        if not p.startswith("/") or p.startswith("//") or os.path.normpath(p) != p:
+            errors.append(f"backup.paths: {p!r} must be an absolute path, without trailing slash, . or ..")
+    if len(set(paths)) != len(paths):
+        errors.append("backup.paths lists a directory twice")
+    # Overlapping paths would be archived twice: Borg follows a bind mount
+    # of the same filesystem.
+    for a in paths:
+        for b in paths:
+            if a != b and is_within(b, a):
+                errors.append(f"backup.paths: {b} is inside {a}; list only {a}")
+    return errors
+
+
+def is_within(path, parent):
+    return parent == "/" or path == parent or path.startswith(parent + "/")
+
+
+def load_config(path=CONFIG_FILE):
+    try:
+        with open(path, "rb") as f:
+            data = tomllib.load(f)
+    except FileNotFoundError:
+        raise ConfigError(f"{path} does not exist: copy config.example.toml there and edit it") from None
+    except PermissionError:
+        raise ConfigError(f"cannot read {path}: run as root") from None
+    except tomllib.TOMLDecodeError as e:
+        raise ConfigError(f"{path}: {e}") from None
+    try:
+        return parse_config(data)
+    except ConfigError as e:
+        raise ConfigError(f"{path}: {e}") from None
+
+
+# --- the repository's address ------------------------------------------------------
+
+
+@dataclasses.dataclass
+class Remote:
+    host: str
+    port: int
+
+
+def parse_remote(url):
+    """The SSH host and port of a repository URL, or None for a local path."""
+    if url.startswith("ssh://"):
+        parsed = urllib.parse.urlsplit(url)
+        if not parsed.hostname:
+            raise ConfigError(f"repository.url {url!r} names no host")
+        try:
+            port = parsed.port or 22
+        except ValueError:
+            raise ConfigError(f"repository.url {url!r} has an invalid port") from None
+        return Remote(parsed.hostname, port)
+    # scp-like user@host:path (Borg 1.x reads it as SSH too).
+    m = re.fullmatch(r"(?:[^@/:]+@)?(\[[^\]]+\]|[^/:]+):(.*)", url)
+    if m and not url.startswith("/"):
+        return Remote(m.group(1).strip("[]"), 22)
+    return None
+
+
+# --- mounts and the plan ----------------------------------------------------------
+
+
+@dataclasses.dataclass
+class Mount:
+    mountpoint: str
+    root: str
+    fstype: str
+    source: str
+    options: str
+
+
+def _unescape(field):
+    # mountinfo writes space, tab, newline and backslash as \ooo.
+    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), field)
+
+
+def parse_mountinfo(text):
+    mounts = []
+    for line in text.splitlines():
+        fields = line.split(" ")
+        try:
+            sep = fields.index("-", 6)
+        except ValueError:
+            continue
+        mounts.append(
+            Mount(
+                mountpoint=_unescape(fields[4]),
+                root=_unescape(fields[3]),
+                fstype=fields[sep + 1],
+                source=_unescape(fields[sep + 2]),
+                options=fields[sep + 3] if len(fields) > sep + 3 else "",
+            )
+        )
+    return mounts
+
+
+def read_mounts():
+    return parse_mountinfo(Path("/proc/self/mountinfo").read_text())
+
+
+def find_mount(path, mounts):
+    """The mount a path is on: the longest mount point that contains it, and of
+    several at the same place the last, which hides the others."""
+    best = None
+    for m in mounts:
+        if is_within(path, m.mountpoint) and (best is None or len(m.mountpoint) >= len(best.mountpoint)):
+            best = m
+    return best
+
+
+@dataclasses.dataclass
+class Source:
+    path: str  # what the archive holds, as configured
+    kind: str  # "snapshot" or "live"
+    mount: Mount
+    subvolume: str = ""  # snapshot: the subvolume's root directory
+    relative: str = ""  # snapshot: the path inside the subvolume ("" for its root)
+    reason: str = ""  # live: why there is no snapshot
+
+    def describe(self):
+        if self.kind == "snapshot":
+            inside = f", {self.relative}" if self.relative else ""
+            return f"snapshot of Btrfs subvolume {self.subvolume}{inside} (on {self.mount.source})"
+        return f"live ({self.reason})"
+
+
+def subvolume_root(path, mount, lstat=os.lstat):
+    """The root of the Btrfs subvolume a path is in: the highest directory, up
+    to the mount point, on the same device (each subvolume has its own)."""
+    dev = lstat(path).st_dev
+    current = path
+    while current != mount.mountpoint:
+        parent = os.path.dirname(current)
+        if lstat(parent).st_dev != dev:
+            break
+        current = parent
+    return current
+
+
+def plan_sources(paths, mounts, snapshots, lstat=os.lstat):
+    sources = []
+    for p in paths:
+        try:
+            st = lstat(p)
+        except FileNotFoundError:
+            raise Failure(f"{p} (in backup.paths) does not exist") from None
+        if stat.S_ISLNK(st.st_mode):
+            raise Failure(f"{p} (in backup.paths) is a symbolic link: list {os.path.realpath(p)} instead")
+        if not stat.S_ISDIR(st.st_mode):
+            raise Failure(f"{p} (in backup.paths) is not a directory")
+        mount = find_mount(p, mounts)
+        if mount is None:
+            raise Failure(f"no mount found for {p}")
+        if not snapshots:
+            sources.append(Source(p, "live", mount, reason="snapshots are off"))
+            continue
+        if mount.fstype != "btrfs":
+            sources.append(Source(p, "live", mount, reason=f"{mount.fstype}: no snapshots"))
+            continue
+        root = subvolume_root(p, mount, lstat)
+        if lstat(root).st_ino != BTRFS_SUBVOLUME_INO:
+            # A bind mount of a directory inside a subvolume: its subvolume's
+            # root is not reachable here.
+            sources.append(Source(p, "live", mount, reason="mounted below its subvolume's root"))
+            continue
+        relative = os.path.relpath(p, root)
+        sources.append(Source(p, "snapshot", mount, subvolume=root, relative="" if relative == "." else relative))
+    return sources
+
+
+def archive_path(path):
+    """What Borg is given for a path, from inside the mirror."""
+    return "." if path == "/" else path.lstrip("/")
+
+
+# --- commands we run ------------------------------------------------------------------
+
+# Set by the signal handler; checked between steps.
+_stop = {"signal": None, "child": None}
+
+
+def _on_signal(signum, _frame):
+    _stop["signal"] = signal.Signals(signum).name
+    child = _stop["child"]
+    # systemd sends SIGINT (KillSignal) to every process in the service, Borg
+    # included, and a terminal sends Ctrl-C to the whole group. A SIGTERM
+    # for this process alone becomes a SIGINT for Borg, which then saves a
+    # checkpoint before it exits.
+    if signum == signal.SIGTERM and child is not None and child.poll() is None:
+        try:
+            child.send_signal(signal.SIGINT)
+        except OSError:
+            pass
+
+
+def install_signal_handlers():
+    signal.signal(signal.SIGINT, _on_signal)
+    signal.signal(signal.SIGTERM, _on_signal)
+    signal.signal(signal.SIGHUP, _on_signal)
+
+
+def check_stop():
+    if _stop["signal"]:
+        raise Stopped(_stop["signal"])
+
+
+def run(argv, *, check=True, capture=True, timeout=None, env=None, cwd=None, input=None):
+    """A short command. Never raises on a signal: the handler only records it."""
+    try:
+        result = subprocess.run(
+            argv, capture_output=capture, text=True, timeout=timeout, env=env, cwd=cwd, input=input, check=False
+        )
+    except FileNotFoundError:
+        raise Failure(f"{argv[0]} is not installed") from None
+    except subprocess.TimeoutExpired:
+        raise Failure(f"{argv[0]} did not finish within {timeout} s") from None
+    if check and result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip() if capture else ""
+        raise Failure(f"{shlex.join(argv)} failed ({result.returncode}){': ' + detail if detail else ''}")
+    return result
+
+
+# --- Borg ---------------------------------------------------------------------------
+
+
+def borg_env(config):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("BORG_")}
+    rsh = [
+        "ssh",
+        "-i", str(config.ssh_key),
+        "-o", "IdentitiesOnly=yes",
+        "-o", f"UserKnownHostsFile={config.known_hosts}",
+        "-o", "GlobalKnownHostsFile=/dev/null",
+        "-o", "StrictHostKeyChecking=yes",
+        "-o", "UpdateHostKeys=no",
+        "-o", "BatchMode=yes",
+        "-o", "ConnectTimeout=30",
+        "-o", "ServerAliveInterval=30",
+        "-o", "ServerAliveCountMax=3",
+    ]  # fmt: skip
+    env.update(
+        {
+            "BORG_REPO": config.repository,
+            "BORG_PASSCOMMAND": shlex.join(["cat", str(config.passphrase_file)]),
+            "BORG_RSH": shlex.join(rsh),
+            "BORG_CONFIG_DIR": str(STATE_DIR / "borg"),
+            "BORG_CACHE_DIR": str(CACHE_DIR / "borg"),
+            "BORG_EXIT_CODES": "modern",
+            "BORG_RELOCATED_REPO_ACCESS_IS_OK": "no",
+            "BORG_UNKNOWN_UNENCRYPTED_REPO_ACCESS_IS_OK": "no",
+            "BORG_HOSTNAME_IS_UNIQUE": "yes",
+        }
+    )
+    if config.remote_path:
+        env["BORG_REMOTE_PATH"] = config.remote_path
+    return env
+
+
+def classify(rc):
+    if rc == 0:
+        return "ok"
+    if rc in RC_WARNINGS:
+        return "warning"
+    if rc in RC_CONNECTION:
+        return "offline"
+    return "error"
+
+
+@dataclasses.dataclass
+class BorgResult:
+    rc: int
+    kind: str
+    stdout: str
+    tail: list  # the last lines Borg wrote to stderr
+
+    def message(self):
+        lines = [line for line in self.tail if line.strip()]
+        return lines[-1].strip() if lines else f"borg exited with {self.rc}"
+
+
+def borg(config, args, *, cwd=None, capture_stdout=False, quiet=False):
+    """Runs borg, its stderr copied to ours, and keeps the last lines."""
+    if not quiet:
+        log("borg " + shlex.join(args))
+    try:
+        child = subprocess.Popen(
+            ["borg", *args],
+            env=borg_env(config),
+            cwd=cwd,
+            stdout=subprocess.PIPE if capture_stdout else None,
+            stderr=subprocess.PIPE,
+            text=True,
+            errors="replace",
+        )
+    except FileNotFoundError:
+        raise Failure("borg is not installed (pacman -S borg)") from None
+    _stop["child"] = child
+    tail = []
+    try:
+        # stdout is small when captured (a list, JSON); stderr is streamed.
+        for line in child.stderr:
+            if not quiet:
+                _emit(6, "", line.rstrip("\n"))
+            tail.append(line.rstrip("\n"))
+            del tail[:-20]
+        stdout = child.stdout.read() if capture_stdout else ""
+        rc = child.wait()
+    finally:
+        _stop["child"] = None
+    return BorgResult(rc, classify(rc), stdout, tail)
+
+
+def borg_version():
+    result = run(["borg", "--version"])
+    m = re.match(r"borg (\d+)\.(\d+)", result.stdout.strip())
+    if not m:
+        raise Failure(f"cannot read Borg's version from {result.stdout.strip()!r}")
+    return int(m.group(1)), int(m.group(2))
+
+
+def require_borg_1_4():
+    major, minor = borg_version()
+    if major != 1 or minor < 4:
+        raise Failure(f"Borg {major}.{minor} is installed; cachy-borg needs Borg 1.4 (1.x from 1.4 on)")
+
+
+def create_args(config, archive):
+    args = [
+        "create",
+        "--stats",
+        "--one-file-system",
+        "--exclude-caches",
+        "--exclude-if-present", ".nobackup",
+        "--compression", config.compression,
+        "--lock-wait", LOCK_WAIT,
+        "--checkpoint-interval", CHECKPOINT_INTERVAL,
+    ]  # fmt: skip
+    if config.upload_limit_kib:
+        args += ["--upload-ratelimit", str(config.upload_limit_kib)]
+    for pattern in config.excludes():
+        args += ["--exclude", pattern]
+    args.append(f"::{archive}")
+    args += [archive_path(p) for p in config.paths]
+    return args
+
+
+def prune_args(config):
+    args = ["prune", "--lock-wait", LOCK_WAIT, "--glob-archives", f"{config.archive_prefix}-*"]
+    if config.keep_within:
+        args += ["--keep-within", config.keep_within]
+    for name in ("hourly", "daily", "weekly", "monthly", "yearly"):
+        count = getattr(config, f"keep_{name}")
+        if count:
+            args += [f"--keep-{name}", str(count)]
+    return args
+
+
+# --- snapshots ---------------------------------------------------------------------------
+
+
+def private_mounts():
+    """Moves this process into a mount namespace of its own: every mount it
+    makes goes when it exits, even if it is killed."""
+    os.unshare(os.CLONE_NEWNS)
+    run(["mount", "--make-rprivate", "/"])
+
+
+def mounted_below(path):
+    return [m.mountpoint for m in read_mounts() if is_within(m.mountpoint, str(path))]
+
+
+def make_dir(path, mode=0o700):
+    path.mkdir(mode=mode, parents=True, exist_ok=True)
+    st = os.lstat(path)
+    if not stat.S_ISDIR(st.st_mode):
+        raise Failure(f"{path} is not a directory")
+
+
+def is_subvolume(path):
+    st = os.lstat(path)
+    return stat.S_ISDIR(st.st_mode) and st.st_ino == BTRFS_SUBVOLUME_INO
+
+
+def is_read_only(path):
+    result = run(["btrfs", "property", "get", "-ts", str(path), "ro"], check=False)
+    return result.returncode == 0 and result.stdout.strip() == "ro=true"
+
+
+class Workspace:
+    """Snapshots every Btrfs subvolume the paths are on, and mounts each path,
+    read-only, at MIRROR/<path>: from its snapshot, or else from the live
+    filesystem. Exiting unmounts everything and deletes the snapshots.
+
+    Only ever deletes read-only subvolumes inside SNAPSHOT_DIR at a Btrfs
+    filesystem's top level: the ones this creates."""
+
+    def __init__(self, sources):
+        self.sources = sources
+        self.binds = []
+        self.snapshots = []
+        self.tops = []
+
+    def __enter__(self):
+        try:
+            self._prepare()
+        except BaseException:
+            self._cleanup()
+            raise
+        return self
+
+    def __exit__(self, *_exc):
+        self._cleanup()
+
+    def _prepare(self):
+        make_dir(RUN_DIR)
+        leftovers = mounted_below(RUN_DIR)
+        for mountpoint in sorted(leftovers, key=len, reverse=True):
+            run(["umount", mountpoint], check=False)
+        if mounted_below(RUN_DIR):
+            raise Failure(f"something is still mounted under {RUN_DIR}")
+        make_dir(MIRROR)
+        by_filesystem = {}
+        for source in self.sources:
+            if source.kind == "snapshot":
+                by_filesystem.setdefault(source.mount.source, []).append(source)
+        # Every top level is mounted and cleared of leftovers before any new
+        # snapshot: two device names can be one filesystem, and the second
+        # clearing would otherwise delete the first's new snapshots.
+        snapdirs = []
+        for index, (device, sources) in enumerate(by_filesystem.items()):
+            top = TOPS / str(index)
+            make_dir(top)
+            run(["mount", "-t", "btrfs", "-o", "subvolid=5", device, str(top)])
+            self.tops.append(top)
+            snapdir = top / SNAPSHOT_DIR
+            if os.path.lexists(snapdir):
+                if not stat.S_ISDIR(os.lstat(snapdir).st_mode):
+                    raise Failure(f"{device}: {SNAPSHOT_DIR} at the top level is not a directory")
+                self._remove_leftovers(snapdir)
+            snapdirs.append((snapdir, sources))
+        snapshot_of = {}
+        for snapdir, sources in snapdirs:
+            make_dir(snapdir)
+            for source in sources:
+                if source.subvolume in snapshot_of:
+                    continue
+                check_stop()
+                rootid = run(["btrfs", "inspect-internal", "rootid", source.subvolume]).stdout.strip()
+                if not rootid.isdigit():
+                    raise Failure(f"btrfs gave no subvolume id for {source.subvolume}: {rootid!r}")
+                destination = snapdir / rootid
+                run(["btrfs", "subvolume", "snapshot", "-r", source.subvolume, str(destination)])
+                self.snapshots.append(destination)
+                snapshot_of[source.subvolume] = destination
+                log(f"Snapshot of {source.subvolume} made")
+        for source in self.sources:
+            check_stop()
+            target = MIRROR / archive_path(source.path) if source.path != "/" else MIRROR
+            make_dir(target, 0o755)
+            if source.kind == "snapshot":
+                origin = snapshot_of[source.subvolume] / source.relative if source.relative else snapshot_of[source.subvolume]
+            else:
+                origin = Path(source.path)
+                log(f"{source.path} is read live: {source.reason}")
+            run(["mount", "--bind", "-o", "ro", str(origin), str(target)])
+            self.binds.append(target)
+
+    def _remove_leftovers(self, snapdir):
+        for entry in sorted(snapdir.iterdir()):
+            if is_subvolume(entry) and is_read_only(entry):
+                log(f"Deleting {entry.name}, a snapshot left by an earlier run")
+                run(["btrfs", "subvolume", "delete", str(entry)])
+            else:
+                warn(f"{entry} is not a read-only snapshot, so not cachy-borg's: left alone")
+
+    def _cleanup(self):
+        for target in reversed(self.binds):
+            result = run(["umount", str(target)], check=False)
+            if result.returncode != 0:
+                warn(f"cannot unmount {target}: {result.stderr.strip()}")
+        self.binds = []
+        for snapshot in reversed(self.snapshots):
+            result = run(["btrfs", "subvolume", "delete", str(snapshot)], check=False)
+            if result.returncode != 0:
+                warn(f"cannot delete the snapshot {snapshot} (the next run tries again): {result.stderr.strip()}")
+        self.snapshots = []
+        for top in reversed(self.tops):
+            result = run(["umount", str(top)], check=False)
+            if result.returncode != 0:
+                warn(f"cannot unmount {top}: {result.stderr.strip()}")
+        self.tops = []
+
+
+# --- when not to run ------------------------------------------------------------------
+
+
+def _read(path):
+    try:
+        return path.read_text().strip()
+    except OSError:
+        return ""
+
+
+def on_battery(power_supply=POWER_SUPPLY):
+    """True when a system battery discharges and no charger is online. A
+    mouse's or headset's battery (scope Device) does not count."""
+    try:
+        supplies = list(power_supply.iterdir())
+    except OSError:
+        return False
+    charger_online = False
+    discharging = False
+    for supply in supplies:
+        kind = _read(supply / "type")
+        if kind in ("Mains", "USB", "Wireless") and _read(supply / "online") == "1":
+            charger_online = True
+        elif kind == "Battery" and _read(supply / "scope") != "Device":
+            if _read(supply / "status") == "Discharging":
+                discharging = True
+    return discharging and not charger_online
+
+
+def parse_metered(busctl_output):
+    # NetworkManager's NMMetered: 1 yes, 3 guess yes (a phone's hotspot).
+    parts = busctl_output.split()
+    return len(parts) == 2 and parts[0] == "u" and parts[1] in ("1", "3")
+
+
+def metered():
+    try:
+        result = subprocess.run(
+            ["busctl", "--system", "--timeout=5", "get-property", "org.freedesktop.NetworkManager",
+             "/org/freedesktop/NetworkManager", "org.freedesktop.NetworkManager", "Metered"],
+            capture_output=True, text=True, timeout=10, check=False,
+        )  # fmt: skip
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0 and parse_metered(result.stdout)
+
+
+def skip_reason(config):
+    if config.skip_on_battery and on_battery():
+        return "on battery"
+    if config.skip_on_metered and metered():
+        return "on a metered connection"
+    return None
+
+
+# --- state ---------------------------------------------------------------------------------
+
+
+def now_utc():
+    return datetime.datetime.now(datetime.UTC).replace(microsecond=0)
+
+
+def iso(moment):
+    return moment.isoformat() if moment else None
+
+
+def parse_time(value):
+    return datetime.datetime.fromisoformat(value) if value else None
+
+
+def load_state():
+    try:
+        return json.loads(STATE_FILE.read_text())
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as e:
+        warn(f"cannot read {STATE_FILE} ({e}): starting a new one")
+        return {}
+
+
+def save_state(state):
+    STATE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    tmp = STATE_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n")
+    os.replace(tmp, STATE_FILE)
+
+
+def due(state, key, hours, now):
+    last = parse_time(state.get(key))
+    return last is None or now - last >= datetime.timedelta(hours=hours)
+
+
+def age(delta):
+    hours = int(delta.total_seconds() // 3600)
+    if hours < 1:
+        return "less than an hour"
+    if hours < 48:
+        return f"{hours} hour{'s' if hours != 1 else ''}"
+    return f"{hours // 24} days"
+
+
+def local(moment):
+    return moment.astimezone().strftime("%Y-%m-%d %H:%M")
+
+
+# --- notifications ----------------------------------------------------------------------
+
+
+@dataclasses.dataclass
+class Outcome:
+    result: str  # ok, skipped, interrupted, failed
+    message: str
+    archive: str = ""
+
+
+@dataclasses.dataclass
+class Notice:
+    critical: bool
+    summary: str
+    body: str
+
+
+def decide(state, outcome, now, alert_after_hours):
+    """Updates state for a run's outcome and returns what to tell the user.
+
+    A failure is told once, when it starts; a long time without a backup once
+    a day; and the first success after either."""
+    notices = []
+    state.setdefault("first_run", iso(now))
+    reference = parse_time(state.get("last_success")) or parse_time(state["first_run"])
+    if outcome.result == "ok":
+        if state.get("failure_notified") or state.get("stale_notified_at"):
+            notices.append(Notice(False, "Backups work again", f"Archive {outcome.archive} was made."))
+        state["failing_since"] = None
+        state["failure_notified"] = False
+        state["stale_notified_at"] = None
+        return notices
+    since = f"The last backup was made {age(now - reference)} ago." if state.get("last_success") else "No backup was made yet."
+    if outcome.result == "failed":
+        if not state.get("failing_since"):
+            state["failing_since"] = iso(now)
+        if not state.get("failure_notified"):
+            state["failure_notified"] = True
+            notices.append(Notice(True, "Backup failed", f"{outcome.message}\n{since}\nsudo journalctl -u cachy-borg"))
+            return notices
+    stale = now - reference >= datetime.timedelta(hours=alert_after_hours)
+    last_told = parse_time(state.get("stale_notified_at"))
+    if stale and (last_told is None or now - last_told >= datetime.timedelta(hours=24)):
+        state["stale_notified_at"] = iso(now)
+        what = f"No backup for {age(now - reference)}" if state.get("last_success") else "No backup yet"
+        notices.append(Notice(True, what, f"The last run: {outcome.result}: {outcome.message}"))
+    return notices
+
+
+def desktop_sessions(run_user=Path("/run/user")):
+    """The users with a session bus: everyone logged in."""
+    sessions = []
+    try:
+        entries = sorted(run_user.iterdir())
+    except OSError:
+        return sessions
+    for entry in entries:
+        if not entry.name.isdigit() or int(entry.name) < 1000 or not (entry / "bus").exists():
+            continue
+        try:
+            sessions.append((pwd.getpwuid(int(entry.name)).pw_name, entry))
+        except KeyError:
+            continue
+    return sessions
+
+
+def notify_desktop(notice):
+    """Shows a notification to each logged-in user, through their session bus
+    (org.freedesktop.Notifications). Returns the users reached."""
+    reached = []
+    for name, runtime in desktop_sessions():
+        argv = [
+            "runuser", "-u", name, "--",
+            "env", f"DBUS_SESSION_BUS_ADDRESS=unix:path={runtime}/bus", f"XDG_RUNTIME_DIR={runtime}",
+            "busctl", "--user", "--timeout=10", "--",
+            "call", "org.freedesktop.Notifications", "/org/freedesktop/Notifications",
+            "org.freedesktop.Notifications", "Notify", "susssasa{sv}i",
+            "cachy-borg", "0", "drive-harddisk", notice.summary, notice.body,
+            "0", "1", "urgency", "y", "2" if notice.critical else "1", "-1",
+        ]  # fmt: skip
+        try:
+            result = subprocess.run(argv, capture_output=True, text=True, timeout=20, check=False)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            warn(f"cannot notify {name}: {e}")
+            continue
+        if result.returncode == 0:
+            reached.append(name)
+        else:
+            warn(f"cannot notify {name}: {result.stderr.strip()}")
+    return reached
+
+
+def ping(url, suffix="", body=""):
+    """healthchecks.io (or compatible): suffix "" success, "/fail", "/log"."""
+    if not url:
+        return True
+    request = urllib.request.Request(
+        url.rstrip("/") + suffix,
+        data=body.encode()[:10000],
+        headers={"User-Agent": f"cachy-borg/{__version__}"},
+        method="POST",
+    )
+    host = urllib.parse.urlsplit(url).hostname
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(request, timeout=10):
+                return True
+        except (urllib.error.URLError, OSError) as e:
+            last = e
+            if attempt < 2:
+                time.sleep(2 * (attempt + 1))
+    # The URL is a secret of sorts: only its host is logged.
+    warn(f"cannot ping {host}: {last}")
+    return False
+
+
+# --- run -----------------------------------------------------------------------------------
+
+
+def require_root():
+    if os.geteuid() != 0:
+        raise SystemExit("cachy-borg: run this as root (sudo)")
+
+
+def acquire_lock():
+    make_dir(RUN_DIR)
+    handle = open(RUN_DIR / "lock", "w")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        handle.close()
+        return None
+    return handle
+
+
+def check_secrets(config):
+    try:
+        st = os.stat(config.passphrase_file)
+    except FileNotFoundError:
+        raise Failure(f"{config.passphrase_file} does not exist: run cachy-borg init") from None
+    if st.st_mode & 0o077:
+        raise Failure(f"{config.passphrase_file} can be read by others: chmod 600 it")
+    if parse_remote(config.repository):
+        for path in (config.ssh_key, config.known_hosts):
+            if not path.exists():
+                raise Failure(f"{path} does not exist: run cachy-borg init")
+
+
+def backup(config, state, now):
+    """One backup and the repository's upkeep. Returns an Outcome, or raises
+    Failure or Stopped."""
+    require_borg_1_4()
+    check_secrets(config)
+
+    # Opening the repository first: offline, the run ends here, before any
+    # snapshot.
+    probe = borg(config, ["list", "--lock-wait", LOCK_WAIT, "--last", "1", "--short"], capture_stdout=True, quiet=True)
+    check_stop()
+    if probe.kind == "offline":
+        return Outcome("skipped", f"the repository cannot be reached: {probe.message()}")
+    if probe.rc == RC_REPOSITORY_MISSING:
+        raise Failure("the repository does not exist: run cachy-borg init")
+    if probe.rc == RC_PASSPHRASE_WRONG:
+        raise Failure(f"the passphrase in {config.passphrase_file} does not open the repository")
+    if probe.kind == "error":
+        raise Failure(f"Borg cannot open the repository: {probe.message()}")
+
+    sources = plan_sources(config.paths, read_mounts(), config.snapshots)
+    archive = f"{config.archive_prefix}-{now.astimezone().strftime('%Y-%m-%dT%H:%M:%S')}"
+    with Workspace(sources):
+        check_stop()
+        created = borg(config, create_args(config, archive), cwd=MIRROR)
+    if _stop["signal"]:
+        raise Stopped(_stop["signal"])
+    if created.kind == "offline":
+        return Outcome("skipped", f"the connection was lost; the next run goes on from Borg's checkpoint: {created.message()}")
+    if created.rc == RC_LOCK_TIMEOUT:
+        raise Failure("the repository stayed locked for 10 minutes: is a borg mount or another backup still running?")
+    if created.kind == "error":
+        raise Failure(f"borg create failed: {created.message()}")
+    state["last_success"] = iso(now)
+    state["last_archive"] = archive
+    save_state(state)
+    note = " (with warnings: see the journal)" if created.kind == "warning" else ""
+    log(f"Archive {archive} made{note}")
+
+    # Upkeep. Offline or stopped here, the backup still counts; what is left
+    # runs next time.
+    pruned = borg(config, prune_args(config))
+    check_stop()
+    if pruned.kind == "offline":
+        return Outcome("ok", f"archive {archive} made; prune waits for the next run", archive)
+    if pruned.kind == "error":
+        raise Failure(f"archive {archive} made, but prune failed: {pruned.message()}")
+    if due(state, "last_compact", config.compact_interval_hours, now):
+        compacted = borg(config, ["compact", "--lock-wait", LOCK_WAIT])
+        check_stop()
+        if compacted.kind == "error":
+            raise Failure(f"archive {archive} made, but compact failed: {compacted.message()}")
+        if compacted.kind != "offline":
+            state["last_compact"] = iso(now)
+    if config.check_interval_hours and due(state, "last_check", config.check_interval_hours, now):
+        # A partial check: each one goes on where the last stopped, so the
+        # whole repository is read over several days.
+        checked = borg(
+            config,
+            ["check", "--repository-only", "--max-duration", str(config.check_max_minutes * 60), "--lock-wait", LOCK_WAIT],
+        )
+        check_stop()
+        if checked.kind == "error":
+            raise Failure(f"archive {archive} made, but the repository check failed: {checked.message()}")
+        if checked.kind != "offline":
+            state["last_check"] = iso(now)
+    return Outcome("ok", f"archive {archive} made{note}", archive)
+
+
+def finish(state, config, outcome, now):
+    state["last_run"] = iso(now)
+    state["last_result"] = outcome.result
+    state["last_message"] = outcome.message
+    alert_after = config.alert_after_hours if config else Config.alert_after_hours
+    notices = decide(state, outcome, now, alert_after)
+    save_state(state)
+    (error if outcome.result == "failed" else log)(f"Result: {outcome.result}: {outcome.message}")
+    if config is None or config.desktop:
+        for notice in notices:
+            notify_desktop(notice)
+    url = config.healthchecks_url if config else ""
+    if outcome.result == "ok":
+        ping(url, "", outcome.message)
+    elif outcome.result == "failed":
+        ping(url, "/fail", outcome.message)
+    else:
+        ping(url, "/log", f"{outcome.result}: {outcome.message}")
+    return 1 if outcome.result == "failed" else 0
+
+
+def cmd_run(args):
+    require_root()
+    now = now_utc()
+    lock = acquire_lock()
+    if lock is None:
+        log("Another run is in progress: this one does nothing.")
+        return 0
+    install_signal_handlers()
+    state = load_state()
+    try:
+        config = load_config()
+    except ConfigError as e:
+        return finish(state, None, Outcome("failed", str(e)), now)
+    if not args.force:
+        reason = skip_reason(config)
+        if reason:
+            return finish(state, config, Outcome("skipped", reason), now)
+    try:
+        private_mounts()
+        outcome = backup(config, state, now)
+    except Stopped as e:
+        outcome = Outcome("interrupted", f"stopped by {e} before the run ended; the next run goes on from there")
+    except Failure as e:
+        outcome = Outcome("failed", str(e))
+    except Exception as e:  # noqa: BLE001 - a bug must still notify
+        error(traceback.format_exc())
+        outcome = Outcome("failed", f"unexpected error: {e!r}")
+    return finish(state, config, outcome, now)
+
+
+# --- init ------------------------------------------------------------------------------------
+
+
+def write_new(path, content, mode):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+    with os.fdopen(fd, "w") as f:
+        f.write(content)
+
+
+def fingerprint(key_line):
+    result = run(["ssh-keygen", "-l", "-f", "-"], input=key_line + "\n")
+    # "256 SHA256:abc... host (ED25519)"
+    return result.stdout.split()[1]
+
+
+def trust_host(config, remote, expected):
+    keys = run(["ssh-keyscan", "-T", "15", "-p", str(remote.port), remote.host], check=False)
+    lines = [line for line in keys.stdout.splitlines() if line.strip() and not line.startswith("#")]
+    if not lines:
+        raise Failure(f"cannot read {remote.host}'s host keys (port {remote.port}): {keys.stderr.strip()}")
+    found = [(fingerprint(line), line) for line in lines]
+    if expected:
+        accepted = [line for fp, line in found if fp == expected]
+        if not accepted:
+            seen = ", ".join(fp for fp, _ in found)
+            raise Failure(f"{remote.host} offers no key with fingerprint {expected} (it offers: {seen})")
+    else:
+        print(f"{remote.host} (port {remote.port}) offers these host keys:")
+        for fp, line in found:
+            print(f"  {fp}  {line.split()[1]}")
+        if not sys.stdin.isatty():
+            raise Failure("compare them with the fingerprints the server's provider publishes, then run init again with --host-key")
+        answer = input("Do they match the fingerprints the server's provider publishes? [y/N] ")
+        if answer.strip().lower() not in ("y", "yes"):
+            raise Failure("host keys not trusted: nothing written")
+        accepted = [line for _, line in found]
+    write_new(config.known_hosts, "\n".join(accepted) + "\n", 0o644)
+    print(f"Wrote {config.known_hosts}")
+
+
+def cmd_init(args):
+    require_root()
+    config = load_config()
+    make_dir(ETC)
+    if not config.passphrase_file.exists():
+        write_new(config.passphrase_file, secrets.token_urlsafe(32) + "\n", 0o600)
+        print(f"Created the repository's passphrase: {config.passphrase_file}")
+    remote = parse_remote(config.repository)
+    if remote:
+        if not config.ssh_key.exists():
+            comment = f"cachy-borg@{default_prefix()}"
+            run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", comment, "-f", str(config.ssh_key)])
+            print(f"Created the SSH key: {config.ssh_key}")
+        if not config.known_hosts.exists():
+            trust_host(config, remote, args.host_key)
+        print("\nThe server must accept this public key (README.md, \"Setting up\"):")
+        print(Path(str(config.ssh_key) + ".pub").read_text().strip())
+    require_borg_1_4()
+    probe = borg(config, ["list", "--lock-wait", LOCK_WAIT, "--last", "1", "--short"], capture_stdout=True, quiet=True)
+    if probe.rc == RC_REPOSITORY_MISSING:
+        # quiet: Borg's advice to export the key is done below.
+        created = borg(config, ["init", "--encryption=repokey-blake2", "--make-parent-dirs"], quiet=True)
+        if created.rc != 0:
+            raise Failure(f"borg init failed: {created.message()}")
+        print("\nCreated the repository.")
+    elif probe.kind == "offline":
+        raise Failure(
+            f"cannot reach the repository: {probe.message()}\n"
+            "Install the public key above on the server, then run cachy-borg init again."
+        )
+    elif probe.kind == "error":
+        raise Failure(f"Borg cannot open the repository: {probe.message()}")
+    else:
+        print("\nThe repository exists and opens with this passphrase.")
+    key_file = ETC / "repository-key.txt"
+    if not key_file.exists():
+        exported = borg(config, ["key", "export", config.repository, str(key_file)], quiet=True)
+        if exported.rc != 0:
+            raise Failure(f"borg key export failed: {exported.message()}")
+        os.chmod(key_file, 0o600)
+    print(
+        f"\nKeep a copy of {config.passphrase_file} and {key_file} away from this machine (a password\n"
+        "manager): without both, nobody can read the backups, you included.\n"
+        "Then start the hourly backups:\n"
+        "  sudo systemctl enable --now cachy-borg.timer"
+    )
+    return 0
+
+
+# --- status, plan, notify-test, borg ------------------------------------------------------------
+
+
+def cmd_status(_args):
+    require_root()
+    state = load_state()
+    now = now_utc()
+    if not state:
+        print("No run yet.")
+        return 0
+    success = parse_time(state.get("last_success"))
+    if success:
+        print(f"Last backup:   {local(success)} ({age(now - success)} ago), {state.get('last_archive', '')}")
+    else:
+        print("Last backup:   none yet")
+    last_run = parse_time(state.get("last_run"))
+    if last_run:
+        print(f"Last run:      {local(last_run)}: {state.get('last_result')}: {state.get('last_message')}")
+    failing = parse_time(state.get("failing_since"))
+    if failing:
+        print(f"Failing since: {local(failing)}")
+    for key, label in (("last_compact", "Last compact"), ("last_check", "Last check")):
+        moment = parse_time(state.get(key))
+        if moment:
+            print(f"{label + ':':<15}{local(moment)}")
+    print("Next run:      systemctl list-timers cachy-borg.timer")
+    return 1 if state.get("last_result") == "failed" else 0
+
+
+def cmd_plan(_args):
+    config = load_config()
+    print(f"Repository: {config.repository}")
+    print(f"Archives:   {config.archive_prefix}-<time>")
+    print("\nPaths:")
+    for source in plan_sources(config.paths, read_mounts(), config.snapshots):
+        print(f"  {source.path}: {source.describe()}")
+    print(f"\nExcluded:   {', '.join(config.excludes()) or 'nothing'}")
+    print("            and directories holding CACHEDIR.TAG or .nobackup")
+    reason = skip_reason(config)
+    print(f"\nNow:        {'a run would skip: ' + reason if reason else 'a run would back up'}")
+    print(f"\nborg {shlex.join(create_args(config, config.archive_prefix + '-<time>'))}")
+    print(f"borg {shlex.join(prune_args(config))}")
+    return 0
+
+
+def cmd_notify_test(_args):
+    require_root()
+    config = load_config()
+    reached = notify_desktop(Notice(False, "cachy-borg test", "Notifications reach you.")) if config.desktop else []
+    print(f"Desktop notification: {', '.join(reached) if reached else 'nobody reached' if config.desktop else 'off'}")
+    if config.healthchecks_url:
+        print(f"healthchecks ping: {'sent' if ping(config.healthchecks_url, '/log', 'notify-test') else 'failed'}")
+    return 0 if reached or not config.desktop else 1
+
+
+def cmd_borg(argv):
+    require_root()
+    try:
+        config = load_config()
+    except ConfigError as e:
+        raise SystemExit(f"cachy-borg: {e}") from None
+    os.execvpe("borg", ["borg", *argv], borg_env(config))
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    # Everything this writes (state, passphrase, keys) is root's alone.
+    os.umask(0o077)
+    if argv[:1] == ["borg"]:
+        return cmd_borg(argv[1:])
+    parser = argparse.ArgumentParser(
+        prog="cachy-borg", description=__doc__.split("\n\n")[0], formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument("--version", action="version", version=__version__)
+    sub = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
+    p = sub.add_parser("run", help="make one backup now (what the timer runs)")
+    p.add_argument("--force", action="store_true", help="also on battery or a metered connection")
+    p.set_defaults(func=cmd_run)
+    p = sub.add_parser("init", help="create the passphrase, SSH key, known_hosts and repository")
+    p.add_argument("--host-key", metavar="SHA256:...", help="the server's host key fingerprint, from its provider")
+    p.set_defaults(func=cmd_init)
+    sub.add_parser("status", help="the last backup and the last run").set_defaults(func=cmd_status)
+    sub.add_parser("plan", help="what a run would back up, and from where").set_defaults(func=cmd_plan)
+    sub.add_parser("notify-test", help="send a test notification and ping").set_defaults(func=cmd_notify_test)
+    sub.add_parser("borg", help="borg with this machine's repository settings")
+    args = parser.parse_args(argv)
+    try:
+        return args.func(args)
+    except (ConfigError, Failure) as e:
+        print(f"cachy-borg: {e}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

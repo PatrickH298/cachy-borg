@@ -1,0 +1,33 @@
+# One backup: snapshots, borg create, prune, and the repository's upkeep.
+# The timer starts it hourly; README.md explains each setting.
+[Unit]
+Description=Borg backup of this workstation (cachy-borg)
+Documentation=https://github.com/PatrickH298/cachy-borg
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=/etc/cachy-borg/config.toml
+
+[Service]
+Type=oneshot
+ExecStart=@bindir@/cachy-borg run
+# The workstation comes first: the backup gets CPU and disk time only when
+# nothing else wants it.
+Nice=19
+CPUSchedulingPolicy=batch
+IOSchedulingClass=idle
+CPUWeight=20
+IOWeight=20
+# Snapshots are mounted in a mount namespace of the service's own (the
+# program makes one too, for runs started by hand): nobody else sees them.
+PrivateMounts=yes
+PrivateTmp=yes
+StateDirectory=cachy-borg
+StateDirectoryMode=0700
+CacheDirectory=cachy-borg
+CacheDirectoryMode=0700
+# On stop (shutdown, systemctl stop), SIGINT makes Borg save a checkpoint
+# that the next run goes on from; the program then deletes its snapshots.
+KillSignal=SIGINT
+TimeoutStopSec=120
+# A first backup can take days; the timer starts no second run meanwhile.
+TimeoutStartSec=infinity

@@ -1,0 +1,17 @@
+# Hourly backups. A run missed while the machine was off or asleep happens
+# when it is back. To change the schedule: systemctl edit cachy-borg.timer
+[Unit]
+Description=Hourly Borg backup of this workstation (cachy-borg)
+Documentation=https://github.com/PatrickH298/cachy-borg
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+# Spreads the machines that share a server over ten minutes, the same
+# minute every hour for each.
+RandomizedDelaySec=10min
+FixedRandomDelay=true
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

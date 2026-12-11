@@ -1,0 +1,95 @@
+# Lint, unit tests, and the end-to-end test in a CachyOS container.
+#
+# Also weekly: the end-to-end test installs the current CachyOS packages
+# (Borg, Python, systemd, btrfs-progs), so an update that breaks the backups
+# shows here before it shows on a workstation.
+#
+# Third-party code: only GitHub's own checkout action, pinned to a commit. The
+# lint tools are pinned with their hashes in ci/requirements.txt.
+
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    # Mondays 06:41 UTC.
+    - cron: "41 6 * * 1"
+  workflow_dispatch:
+
+# Nothing by default; each job asks for what it needs.
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # The job names are the required status checks in
+  # .github/rulesets/main.json; rename them there too.
+  lint:
+    name: Lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install lint tools (versions and hashes pinned in ci/requirements.txt)
+        run: |
+          python3 -m venv "$RUNNER_TEMP/lint"
+          "$RUNNER_TEMP/lint/bin/pip" install --quiet --require-hashes -r ci/requirements.txt
+          echo "$RUNNER_TEMP/lint/bin" >> "$GITHUB_PATH"
+
+      - name: yamllint
+        run: yamllint --strict .
+
+      - name: shellcheck
+        run: shellcheck tests/*.sh
+
+      - name: actionlint
+        run: actionlint
+
+      - name: zizmor (GitHub Actions security)
+        run: zizmor --persona regular .github/workflows
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  unit:
+    name: Unit tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Unit tests
+        run: python3 -m unittest discover -s tests -p 'test_*.py' -v
+
+  # Runs alongside the others rather than after them: the jobs are
+  # independent, and waiting would add their time to every run.
+  e2e:
+    name: End to end
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The container mounts Btrfs on a loop device: the host's kernel needs
+      # the module loaded.
+      - name: Load Btrfs
+        run: sudo modprobe btrfs
+
+      - name: End-to-end test (CachyOS container, systemd, Btrfs, Borg over SSH)
+        run: tests/e2e.sh

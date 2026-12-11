@@ -1,0 +1,15 @@
+# makepkg's work and output
+/src/
+/pkg/
+*.pkg.tar.*
+
+# Never commit a machine's settings or secrets: this repository is public.
+config.toml
+passphrase
+ssh_key
+ssh_key.pub
+known_hosts
+repository-key.txt
+
+__pycache__/
+*.pyc

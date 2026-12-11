@@ -1,0 +1,89 @@
+# cachy-borg's settings: copy to /etc/cachy-borg/config.toml and
+# set repository.url. Everything else has the default shown, and can stay
+# commented out. An unknown setting is refused, so a typo cannot go unnoticed.
+
+[repository]
+# Where the backups go, one repository per machine: here a Hetzner Storage
+# Box sub-account (port 23, the path relative to its home). A local disk's
+# path works too, for example /mnt/backup-disk/borg.
+url = "ssh://u123456-sub1@u123456.your-storagebox.de:23/./borg"
+
+# The borg command on the server, when it offers several versions and the
+# default is not 1.4.
+# remote_path = ""
+
+# Created by "cachy-borg init" when missing. Keep copies of the
+# passphrase and of the exported key (repository-key.txt) away from this
+# machine: without both, nobody can read the backups.
+# passphrase_file = "/etc/cachy-borg/passphrase"
+# ssh_key = "/etc/cachy-borg/ssh_key"
+# known_hosts = "/etc/cachy-borg/known_hosts"
+
+[backup]
+# Directories to back up. They may not contain each other. Each is read from
+# a snapshot of its Btrfs subvolume, or live on another filesystem. A Btrfs
+# subvolume nested inside one (not the listed directory itself) and other
+# filesystems mounted inside one are left out. List "/" for the whole
+# system, alone.
+# paths = ["/etc", "/home", "/root"]
+
+# More exclusions: Borg patterns, matched against paths without the leading
+# slash. In "sh:" patterns, * stays within one directory and ** crosses
+# them: for example "sh:home/*/Videos" or "sh:home/**/*.qcow2". A directory
+# holding a file named .nobackup, or a CACHEDIR.TAG, is left out too.
+# exclude = []
+
+# The built-in exclusions: caches, trash, KDE's file index, container
+# images, and Steam's game files (not compatdata, which holds saves).
+# `cachy-borg plan` lists them. false turns them off.
+# default_exclude = true
+
+# Archives are named <prefix>-<local time>. Prune only touches this prefix.
+# archive_prefix = "<the short hostname>"
+
+# compression = "zstd,3"
+
+# Back up from Btrfs snapshots: every file as it was at one moment.
+# snapshots = true
+
+# Skip the run on battery, or on a metered connection (NetworkManager's
+# setting, or its guess for a phone's hotspot). "cachy-borg run --force"
+# ignores both.
+# skip_on_battery = true
+# skip_on_metered = true
+
+# Upload limit in KiB/s; 0 is none.
+# upload_limit_kib = 0
+
+[retention]
+# What prune keeps (borg help prune). Archives younger than keep_within are
+# all kept (H hours, d days, w weeks, m months, y years); then the last one
+# of each hour, day, week, month and year, as many as each number says.
+# keep_within = "1d"
+# keep_hourly = 48
+# keep_daily = 14
+# keep_weekly = 8
+# keep_monthly = 12
+# keep_yearly = 0
+
+[maintenance]
+# borg compact frees the space prune released, at most this often.
+# compact_interval_hours = 24
+
+# borg check --repository-only, at most this often and for this long: each
+# check goes on where the last one stopped. 0 hours turns checks off.
+# check_interval_hours = 24
+# check_max_minutes = 10
+
+[notify]
+# Desktop notifications, to everyone logged in: when a run fails (once, when
+# the failures start), when no backup was made for alert_after_hours (once a
+# day), and when backups work again.
+# desktop = true
+# alert_after_hours = 48
+
+# A healthchecks.io check's ping URL (or another server's with the same
+# API): pinged after each backup, /fail after a failed run, /log after a
+# skipped one. Set its period to 1 hour and its grace to what you can
+# tolerate.
+# healthchecks_url = ""

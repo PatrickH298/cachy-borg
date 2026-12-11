@@ -1,0 +1,25 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": "Renovate proposes new action digests and lint tool versions. The test image follows cachyos/cachyos:latest on purpose: the weekly run tests what workstations install. Nothing merges itself.",
+  "extends": [
+    "config:recommended",
+    "helpers:pinGitHubActionDigests"
+  ],
+  "labels": ["dependencies"],
+  "pip_requirements": {
+    "enabled": false
+  },
+  "pip-compile": {
+    "managerFilePatterns": ["/^ci/requirements\\.txt$/"]
+  },
+  "dockerfile": {
+    "enabled": false
+  },
+  "packageRules": [
+    {
+      "description": "CI-only tooling cannot affect the program: one grouped pull request",
+      "matchManagers": ["github-actions", "pip-compile"],
+      "groupName": "CI tooling"
+    }
+  ]
+}
